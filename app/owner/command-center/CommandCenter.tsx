@@ -97,6 +97,7 @@ export function CommandCenter() {
         <div className={styles.meta}><span className={note.priority === "Urgent" || note.priority === "High" ? styles.important : undefined}>{note.priority || "Normal"} priority</span><span>{displayTime(note.timestamp)} PT</span></div>
         <h4>{note.clientName.trim() || "No client name"}</h4>
         <p className={styles.original}>{note.original}</p>
+        {note.ownerUpdates ? <details><summary>Owner updates</summary><p className={styles.original}>{note.ownerUpdates}</p></details> : null}
         {note.parentNoteId ? <details><summary>Previous note</summary><p className={styles.original}>{notes.find(previous => previous.id === note.parentNoteId)?.original || "Linked to an earlier note."}</p></details> : null}
         {notes.filter(next => next.parentNoteId === note.id).map(next => <p key={next.id}>Follow-up: {next.followUpDate} · {next.status === "Cancelled" ? "Cancelled" : next.completedAt ? "Completed" : "Open"}</p>)}
         <p>{note.status === "Cancelled" ? "Cancelled" : note.completedAt || note.status === "Completed" ? "Completed" : note.followUp === "Yes" ? `Follow up: ${note.followUpDate || "Choose a date"}` : "Saved · No follow-up scheduled"}</p>
@@ -174,3 +175,4 @@ export function CommandCenter() {
     </>}
   </div>;
 }
+

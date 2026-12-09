@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { HEADERS, localDate, localTimestamp, fromRow, groupNotes, validateDetails, resolveClientId } from "../app/lib/command-center/model.ts";
 import { saveOriginal, completeNote, cancelNote, completeWithFollowUp, saveInterpretation, readNotes } from "../app/lib/command-center/store.ts";
 import { interpretNote, validateInterpretation } from "../app/lib/command-center/interpret.ts";
 import { GET, POST } from "../app/api/owner/command-center/route.ts";
+import { GET as pepperRead, POST as pepperWrite } from "../app/api/agent/pepper/command-center/route.ts";
+import { verifyPepperApproval } from "../app/lib/command-center/pepperAuth.ts";
 import { createOperationsSession, ROLE_OWNER, ROLE_FIELD_MANAGER, OPERATIONS_SESSION_COOKIE, OPERATIONS_SESSION_ACTIVE_COOKIE } from "../app/lib/booking/ownerAuth.ts";
 
 test("Pacific dates include DST and use local midnight boundaries", () => {
@@ -41,6 +43,10 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
   process.env.OWNER_APPROVAL_TOKEN = "fixture-owner-token";
   process.env.FIELD_MANAGER_ACCESS_TOKEN = "fixture-manager-token";
   process.env.OPENAI_API_KEY = "fixture-ai-key";
+  process.env.COMMAND_CENTER_PEPPER_TOKEN = "p".repeat(43);
+  process.env.COMMAND_CENTER_PEPPER_APPROVAL_SECRET = "a".repeat(43);
+  process.env.COMMAND_CENTER_PEPPER_WRITES_ENABLED = "true";
+  process.env.COMMAND_CENTER_PEPPER_TELEGRAM_OWNER_ID = "42";
   let gridColumns = 12; let rows = [[...HEADERS]]; const receipts = new Set(); let aiFails = true; let aiPrompt; let loseAcknowledgement = false; let missingSheet = false;
   globalThis.fetch = async (input, options = {}) => {
     const url = String(input); const body = options.body ? JSON.parse(String(options.body).startsWith("{") ? options.body : "{}") : {};
@@ -50,9 +56,10 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
       return aiFails ? new Response("unavailable", { status: 503 }) : Response.json({ status: "completed", output: [{ content: [{ type: "output_text", text: JSON.stringify({ clientName: "", summary: "Call tomorrow", type: "Follow-up", priority: "Normal", followUp: true, followUpDate: "2026-10-14", status: "Pending" }) }] }] });
     }
     assert.ok(url.includes("/command-center-fixture"), "Never write operational sheets");
+    if (url.includes("fields=namedRanges")) return Response.json({ namedRanges: [...receipts].map(namedRangeId => ({ namedRangeId })) });
     if (url.includes("?fields=")) return Response.json({ properties: { title: "Owner renamed this spreadsheet" }, sheets: missingSheet ? [] : [{ properties: { sheetId: 7, title: "Notes History", gridProperties: { columnCount: gridColumns } } }] });
     if (url.endsWith("/values:batchUpdate")) {
-      for (const entry of body.data) { const m = /!([A-N])(\d+)/.exec(entry.range); const column = m[1].charCodeAt(0) - 65; entry.values[0].forEach((v, i) => { rows[Number(m[2]) - 1][column + i] = v; }); }
+      for (const entry of body.data) { const m = /!([A-O])(\d+)/.exec(entry.range); const column = m[1].charCodeAt(0) - 65; entry.values[0].forEach((v, i) => { rows[Number(m[2]) - 1][column + i] = v; }); }
       return Response.json({});
     }
     if (url.endsWith(":batchUpdate")) {
@@ -86,12 +93,69 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
   try {
     assert.equal((await GET(req())).status, 401);
     assert.equal((await GET(req(undefined, ROLE_FIELD_MANAGER))).status, 403);
+    const machine = (body) => new Request("https://fixture.test/api/agent/pepper/command-center", {
+      method: body ? "POST" : "GET",
+      headers: { authorization: `Bearer ${"p".repeat(43)}`, "content-type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    assert.equal((await pepperRead(req())).status, 401);
+    assert.equal((await pepperRead(machine())).status, 200);
+    assert.equal(gridColumns, 12, "Pepper reads do not initialize or expand the sheet");
+    const action = {
+      action: "save", id: randomUUID(), original: "Fixture approved Pepper note",
+      details: { clientName: "Fixture", type: "General", priority: "Normal", followUpDate: "" }
+    };
+    function sign(action, revision, owner = "42", issuedAt = Date.now()) {
+      const payload = Buffer.from(JSON.stringify({ audience: "whs-pepper-telegram-command-center-v1", approvalId: randomUUID(), issuedAt,
+        revision, action, telegramOwnerId: owner, telegramUpdateId: 9 })).toString("base64url");
+      return `${payload}.${createHmac("sha256", "a".repeat(43)).update(payload).digest("base64url")}`;
+    }
+    const ticket = sign(action, null);
+    assert.equal(verifyPepperApproval(ticket, Date.now() + 5 * 60_000), undefined);
+    assert.equal((await pepperWrite(machine({ ticket: sign(action, null, "43") }))).status, 403);
+    assert.equal((await pepperWrite(machine({ action }))).status, 403);
+    assert.equal((await pepperWrite(machine({ ticket: ticket + "x" }))).status, 403);
+    assert.equal(rows.length, 1);
+    loseAcknowledgement = true;
+    const written = await pepperWrite(machine({ ticket }));
+    assert.equal(written.status, 200);
+    const firstResult = await written.json();
+    assert.equal(receipts.has(firstResult.auditId), true);
+    assert.deepEqual(await (await pepperWrite(machine({ ticket }))).json(), firstResult);
+    assert.equal(rows.length, 2, "Replayed approval only writes once");
+    const current = async id => (await (await pepperRead(machine())).json()).notes.find(note => note.id === id);
+    const originalRevision = (await current(action.id)).revision;
+    const update = { action: "update", id: action.id, changes: { note: "=literal amendment", priority: "High", followUpDate: "2026-12-29" } };
+    const updateTicket = sign(update, originalRevision);
+    process.env.COMMAND_CENTER_PEPPER_WRITES_ENABLED = "false";
+    assert.equal((await pepperWrite(machine({ ticket: updateTicket }))).status, 503);
+    process.env.COMMAND_CENTER_PEPPER_WRITES_ENABLED = "true";
+    assert.equal((await pepperWrite(machine({ ticket: updateTicket }))).status, 200);
+    const updated = await current(action.id);
+    assert.equal(updated.original, action.original);
+    assert.match(updated.ownerUpdates, /=literal amendment/);
+    assert.equal(updated.priority, "High");
+    assert.equal(updated.followUpDate, "2026-12-29");
+    assert.equal((await pepperWrite(machine({ ticket: sign(update, originalRevision) }))).status, 409);
+    const followUp = { action: "complete-followup", id: action.id, nextStep: "Fixture follow-up", followUpDate: "2027-01-04" };
+    assert.equal((await pepperWrite(machine({ ticket: sign(followUp, updated.revision) }))).status, 200);
+    const linked = (await (await pepperRead(machine())).json()).notes.find(note => note.parentNoteId === action.id);
+    assert.equal(linked.status, "Pending");
+    assert.equal((await pepperWrite(machine({ ticket: sign({ action: "cancel", id: linked.id, reason: "Fixture cancellation" }, linked.revision) }))).status, 200);
+    assert.equal((await current(linked.id)).cancellationReason, "Fixture cancellation");
+    const nextAction = { ...action, id: randomUUID() };
+    assert.equal((await pepperWrite(machine({ ticket: sign(nextAction, null) }))).status, 200);
+    const other = await current(nextAction.id);
+    assert.equal((await pepperWrite(machine({ ticket: sign({ action: "complete", id: other.id }, other.revision) }))).status, 200);
+    rows = [[...HEADERS]];
+    receipts.clear();
+    gridColumns = 12;
     const id = randomUUID(); const original = "  =literal text\nCall tomorrow.  ";
     for (const action of ["save", "complete", "interpret"]) assert.equal((await POST(req({ action, id, original }, ROLE_FIELD_MANAGER))).status, 403);
     const crossOrigin = req({ action: "save", id, original }, ROLE_OWNER); crossOrigin.headers.set("origin", "https://other.test");
     assert.equal((await POST(crossOrigin)).status, 403);
     const savedResponse = await POST(req({ action: "save", id, original }, ROLE_OWNER));
-    assert.equal(savedResponse.status, 200); assert.equal(gridColumns, 14, "Existing sheets expand for cancellation reasons");
+    assert.equal(savedResponse.status, 200); assert.equal(gridColumns, 15, "Existing sheets expand for optional owner updates");
     const savedPayload = await savedResponse.json();
     assert.equal(savedPayload.message, "Saved."); assert.equal(savedPayload.note.original, original); assert.equal(savedPayload.note.id, id);
     assert.match(savedPayload.note.timestamp, /T\d{2}:\d{2}:\d{2}-0[78]:00$/);
@@ -197,3 +261,4 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
     rows = []; missingSheet = true; assert.deepEqual(await readNotes(), []); assert.deepEqual(rows[0], [...HEADERS]); assert.equal(missingSheet, false);
   } finally { globalThis.fetch = oldFetch; for (const key of Object.keys(process.env)) if (!(key in oldEnv)) delete process.env[key]; Object.assign(process.env, oldEnv); }
 });
+

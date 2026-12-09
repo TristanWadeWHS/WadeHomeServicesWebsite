@@ -1,11 +1,11 @@
-export const HEADERS = ["Note ID", "Timestamp", "Client Name", "Client ID", "Original Note", "AI Summary", "Note Type", "Priority", "Follow-Up Required", "Follow-Up Date", "Status", "Completed At", "Cancellation Reason", "Previous Note ID"] as const;
+export const HEADERS = ["Note ID", "Timestamp", "Client Name", "Client ID", "Original Note", "AI Summary", "Note Type", "Priority", "Follow-Up Required", "Follow-Up Date", "Status", "Completed At", "Cancellation Reason", "Previous Note ID", "Owner Updates"] as const;
 export const TIMEZONE = "America/Los_Angeles";
-export type Note = { id: string; timestamp: string; clientName: string; clientId: string; original: string; summary: string; type: string; priority: string; followUp: string; followUpDate: string; status: string; completedAt: string; cancellationReason: string; parentNoteId: string };
+export type Note = { id: string; timestamp: string; clientName: string; clientId: string; original: string; summary: string; type: string; priority: string; followUp: string; followUpDate: string; status: string; completedAt: string; cancellationReason: string; parentNoteId: string; ownerUpdates?: string };
 export function fromRow(row: string[]): Note {
-  const [id = "", timestamp = "", clientName = "", clientId = "", original = "", summary = "", type = "", priority = "", followUp = "", followUpDate = "", status = "", completedAt = "", cancellationReason = "", parentNoteId = ""] = row;
-  return { id, timestamp, clientName, clientId, original, summary, type, priority, followUp, followUpDate, status, completedAt, cancellationReason, parentNoteId };
+  const [id = "", timestamp = "", clientName = "", clientId = "", original = "", summary = "", type = "", priority = "", followUp = "", followUpDate = "", status = "", completedAt = "", cancellationReason = "", parentNoteId = "", ownerUpdates = ""] = row;
+  return { id, timestamp, clientName, clientId, original, summary, type, priority, followUp, followUpDate, status, completedAt, cancellationReason, parentNoteId, ownerUpdates };
 }
-export function toRow(n: Note): string[] { return [n.id, n.timestamp, n.clientName, n.clientId, n.original, n.summary, n.type, n.priority, n.followUp, n.followUpDate, n.status, n.completedAt, n.cancellationReason, n.parentNoteId]; }
+export function toRow(n: Note): string[] { return [n.id, n.timestamp, n.clientName, n.clientId, n.original, n.summary, n.type, n.priority, n.followUp, n.followUpDate, n.status, n.completedAt, n.cancellationReason, n.parentNoteId, n.ownerUpdates ?? ""]; }
 export function localDate(now = new Date()) { return new Intl.DateTimeFormat("en-CA", { timeZone: TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(now); }
 export function localTimestamp(now = new Date()) {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "longOffset" }).formatToParts(now);
@@ -45,3 +45,4 @@ export function validateDetails(value: unknown): NoteDetails {
   if (typeof v.clientName !== "string" || v.clientName.length > 200 || !CATEGORIES.includes(v.type as typeof CATEGORIES[number]) || !PRIORITIES.includes(v.priority as typeof PRIORITIES[number]) || (v.followUpDate !== "" && !validDate(v.followUpDate))) throw new Error("Check the client name, category, priority, and follow-up date.");
   return { clientName: v.clientName.trim(), type: v.type as string, priority: v.priority as string, followUpDate: v.followUpDate as string };
 }
+
