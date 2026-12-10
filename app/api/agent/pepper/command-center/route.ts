@@ -53,7 +53,7 @@ export async function GET(request: Request) {
     const notes = rows.slice(1).map(fromRow).filter(note => note.id).map(note => ({
       ...note, revision: hash(JSON.stringify(note)).toString("hex")
     }));
-    return json({ ok: true, notes });
+    return json({ ok: true, notes, writeActionsPerUpdate: 4 });
   } catch {
     // Fixed stage identifiers only. No credential, provider response, or row data is logged.
     console.warn(JSON.stringify({ event: "pepper_command_center_read_failed", stage }));

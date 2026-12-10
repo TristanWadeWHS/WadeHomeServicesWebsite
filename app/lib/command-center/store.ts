@@ -39,8 +39,8 @@ export async function readExistingPepperNotes(): Promise<Note[]> {
 
 function pepperAuditReceipt(sheetId: number, auditId: string | undefined) {
   if (!auditId) return [];
-  const updateId = /^cc_pepper_(?:save|update|complete|cancel|complete_followup)_\d+_(\d+)_/.exec(auditId)?.[1];
-  const ids = updateId ? [auditId, `cc_pepper_telegram_${updateId}`] : [auditId];
+  const request = /^cc_pepper_(?:save|update|complete|cancel|complete_followup)_\d+_(\d+(?:i[1-3])?)_/.exec(auditId)?.[1];
+  const ids = request ? [auditId, `cc_pepper_telegram_${request}`] : [auditId];
   return ids.map(id => ({ addNamedRange: { namedRange: {
     namedRangeId: id, name: id.replaceAll("-", "_"),
     range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 1 }
@@ -53,8 +53,9 @@ async function pepperAuditExists(auditId: string) {
 }
 
 export async function executePepperApproval(approval: PepperApproval) {
-  const { action, approvalId, issuedAt, revision, telegramUpdateId } = approval;
-  const auditId = `cc_pepper_${action.action.replaceAll("-", "_")}_${issuedAt}_${telegramUpdateId}_${approvalId}`;
+  const { action, approvalId, issuedAt, revision, telegramUpdateId, actionIndex } = approval;
+  const request = actionIndex ? `${telegramUpdateId}i${actionIndex}` : String(telegramUpdateId);
+  const auditId = `cc_pepper_${action.action.replaceAll("-", "_")}_${issuedAt}_${request}_${approvalId}`;
   const confirmed = async () => {
     const records = await readExistingPepperNotes();
     const saved = records.find(item => item.id === action.id);
@@ -82,7 +83,7 @@ export async function executePepperApproval(approval: PepperApproval) {
     if (await pepperAuditExists(auditId)) return confirmed();
     throw new CommandCenterError("The approved note state has changed.", 409);
   }
-  const telegramReceipt = `cc_pepper_telegram_${telegramUpdateId}`;
+  const telegramReceipt = `cc_pepper_telegram_${request}`;
   if (await pepperAuditExists(telegramReceipt)) {
     throw new CommandCenterError("This Telegram update already authorized a different receipt.", 409);
   }

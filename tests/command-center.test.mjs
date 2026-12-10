@@ -106,9 +106,9 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
       details: { clientName: "Fixture", type: "General", priority: "Normal", followUpDate: "" }
     };
     let updateId = 8;
-    function sign(action, revision, owner = "42", issuedAt = Date.now(), telegramUpdateId = ++updateId, audience = "whs-pepper-telegram-command-center-v1") {
+    function sign(action, revision, owner = "42", issuedAt = Date.now(), telegramUpdateId = ++updateId, audience = "whs-pepper-telegram-command-center-v1", actionIndex) {
       const payload = Buffer.from(JSON.stringify({ audience, approvalId: randomUUID(), issuedAt,
-        revision, action, telegramOwnerId: owner, telegramUpdateId })).toString("base64url");
+        revision, action, telegramOwnerId: owner, telegramUpdateId, actionIndex })).toString("base64url");
       return `${payload}.${createHmac("sha256", "a".repeat(43)).update(payload).digest("base64url")}`;
     }
     const ticket = sign(action, null);
@@ -159,6 +159,21 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
     const completedByPepper = await current(other.id);
     assert.equal(completedByPepper.status, "Completed");
     assert.match(completedByPepper.ownerUpdates, /Fixture voicemail and text/);
+    assert.equal((await (await pepperRead(machine())).json()).writeActionsPerUpdate, 4);
+    const batchAction = () => ({ ...action, id: randomUUID() });
+    const batchId = 500;
+    const batchAt = Date.now();
+    const audience = "whs-pepper-telegram-command-center-v1";
+    const first = sign(batchAction(), null, "42", batchAt, batchId, audience, 0);
+    const second = sign(batchAction(), null, "42", batchAt, batchId, audience, 1);
+    const beforeBatch = rows.length;
+    assert.equal((await pepperWrite(machine({ ticket: first }))).status, 200);
+    const secondReceipt = await (await pepperWrite(machine({ ticket: second }))).json();
+    assert.equal(secondReceipt.ok, true);
+    assert.deepEqual(await (await pepperWrite(machine({ ticket: second }))).json(), secondReceipt);
+    assert.equal((await pepperWrite(machine({ ticket: sign(batchAction(), null, "42", batchAt, batchId, audience, 1) }))).status, 409);
+    assert.equal((await pepperWrite(machine({ ticket: sign(batchAction(), null, "42", batchAt, batchId, audience, 4) }))).status, 403);
+    assert.equal(rows.length, beforeBatch + 2, "Two slots execute once each");
     rows = [[...HEADERS]];
     receipts.clear();
     gridColumns = 12;

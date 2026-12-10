@@ -68,7 +68,7 @@ export function pepperWritesConfigured() {
   return Boolean(signingKey() && /^[1-9][0-9]{0,15}$/.test(process.env.COMMAND_CENTER_PEPPER_TELEGRAM_OWNER_ID ?? ""));
 }
 
-export type PepperApproval = { approvalId: string; issuedAt: number; revision: string | null; action: Action; telegramOwnerId: string; telegramUpdateId: number };
+export type PepperApproval = { approvalId: string; issuedAt: number; revision: string | null; action: Action; telegramOwnerId: string; telegramUpdateId: number; actionIndex?: number };
 
 export function verifyPepperApproval(ticket: unknown, now = Date.now(), probe = false): PepperApproval | undefined {
   const key = signingKey();
@@ -81,10 +81,11 @@ export function verifyPepperApproval(ticket: unknown, now = Date.now(), probe = 
     if (v.audience !== audience || !noteId.test(v.approvalId) ||
         v.telegramOwnerId !== process.env.COMMAND_CENTER_PEPPER_TELEGRAM_OWNER_ID ||
         !Number.isSafeInteger(v.telegramUpdateId) || v.telegramUpdateId < 0 ||
+        (v.actionIndex !== undefined && (!Number.isInteger(v.actionIndex) || v.actionIndex < 0 || v.actionIndex > 3)) ||
         !Number.isSafeInteger(v.issuedAt) || v.issuedAt > now || now - v.issuedAt >= lifetimeMs) return;
     const action = parsePepperAction(v.action);
     if (action.action === "save" ? v.revision !== null : !/^[a-f0-9]{64}$/.test(v.revision)) return;
-    return { approvalId: v.approvalId, issuedAt: v.issuedAt, revision: v.revision, action, telegramOwnerId: v.telegramOwnerId, telegramUpdateId: v.telegramUpdateId };
+    return { approvalId: v.approvalId, issuedAt: v.issuedAt, revision: v.revision, action, telegramOwnerId: v.telegramOwnerId, telegramUpdateId: v.telegramUpdateId, actionIndex: v.actionIndex };
   } catch { return; }
 }
 
