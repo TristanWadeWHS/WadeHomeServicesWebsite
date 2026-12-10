@@ -208,23 +208,23 @@ export async function getPendingLeads() {
   return getRequestLeads();
 }
 
-export async function getRequestLeads() {
-  const { headers, rows } = await getSheetRows();
+export async function getRequestLeads(readOnly = false) {
+  const { headers, rows } = await getSheetRows(readOnly);
   return rows
     .map((row, index) => sheetRowToLead(headers, row, index + 2))
     .filter((lead) => lead.status === LEAD_STATUS || lead.status === CONFLICT_STATUS);
 }
 
-export async function getActiveJobs() {
-  const { headers, rows } = await getSheetRows();
+export async function getActiveJobs(readOnly = false) {
+  const { headers, rows } = await getSheetRows(readOnly);
   const activeStatuses = new Set([APPROVED_STATUS, LEGACY_APPROVED_STATUS, IN_PROGRESS_STATUS]);
   return rows
     .map((row, index) => sheetRowToLead(headers, row, index + 2))
     .filter((lead) => activeStatuses.has(lead.status));
 }
 
-export async function getManualLeads() {
-  const { headers, rows } = await getSheetRows();
+export async function getManualLeads(readOnly = false) {
+  const { headers, rows } = await getSheetRows(readOnly);
   return rows
     .map((row, index) => sheetRowToLead(headers, row, index + 2))
     .filter((lead) => lead.source === MANUAL_LEAD_SOURCE || lead.status === MANUAL_LEAD_STATUS);
@@ -751,16 +751,20 @@ async function ensureSheetHeaders(
   return headers;
 }
 
-async function getSheetRows() {
+async function getSheetRows(readOnly = false) {
   const spreadsheetId = requireSpreadsheetId();
   const sheetName = process.env.GOOGLE_SHEET_TAB || "Open Leads";
-  const token = await getGoogleAccessToken([SHEETS_SCOPE]);
-  const headers = await ensureSheetHeaders(
+  const token = await getGoogleAccessToken([readOnly ? `${SHEETS_SCOPE}.readonly` : SHEETS_SCOPE]);
+  const existingHeaders = await getSheetHeaders(spreadsheetId, sheetName, token);
+  const headers = readOnly ? existingHeaders : await ensureSheetHeaders(
     spreadsheetId,
     sheetName,
     token,
-    await getSheetHeaders(spreadsheetId, sheetName, token),
+    existingHeaders,
   );
+  if (readOnly && !["Unique ID", "Status", "Name", "Source"].every(column => headers.includes(column))) {
+    throw new Error("Operations read schema is unavailable.");
+  }
   const response = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
       sheetName,
