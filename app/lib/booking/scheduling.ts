@@ -93,6 +93,21 @@ export function isPastBookingDate(dateValue: string, now = new Date()) {
   return dateValue < formatDateValue(now, config.timezone);
 }
 
+export type ManualSchedule = { date: string; start: string; end: string };
+
+export function validateManualSchedule(schedule: ManualSchedule, now = new Date()) {
+  const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  if (!isValidDateValue(schedule.date) || isPastBookingDate(schedule.date, now) ||
+      !clock.test(schedule.start) || !clock.test(schedule.end) || schedule.start >= schedule.end) {
+    return null;
+  }
+  const display = (time: string) => {
+    const hours = Number(time.slice(0, 2));
+    return `${hours % 12 || 12}:${time.slice(3)} ${hours < 12 ? "AM" : "PM"}`;
+  };
+  return { "Confirmed Date": schedule.date, "Confirmed Time": `${display(schedule.start)} – ${display(schedule.end)}` };
+}
+
 export function calendarQueryRangeForDate(dateValue: string) {
   const config = getSchedulingConfig();
   const date = parseDateValue(dateValue);

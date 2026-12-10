@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   APPOINTMENT_TYPES,
   APPROVED_STATUS,
@@ -15,13 +16,14 @@ import {
   SERVICE_OPTIONS,
 } from "./config";
 import type { BusyWindow } from "./scheduling";
-import { isSlotStillAvailable } from "./scheduling";
+import { isSlotStillAvailable, validateManualSchedule, type ManualSchedule } from "./scheduling";
 import type { NormalizedLead, NormalizedManualLead, OwnerDecisionResult, SheetLead } from "./types";
 import {
   escapeSheetCell,
   mapLeadToColumns,
   mapManualLeadToColumns,
   parsePhotoReferences,
+  validateManualLeadInput,
 } from "./validation";
 import { sendCustomerApprovalConfirmation } from "./ownerNotifications";
 
@@ -168,7 +170,7 @@ export async function appendLeadToSheet(leadId: string, lead: NormalizedLead) {
   }
 }
 
-export async function appendManualLeadToSheet(leadId: string, lead: NormalizedManualLead) {
+export async function appendManualLeadToSheet(leadId: string, lead: NormalizedManualLead, receipt?: string) {
   const spreadsheetId = requireSpreadsheetId();
   const sheetName = process.env.GOOGLE_SHEET_TAB || "Open Leads";
   const token = await getGoogleAccessToken([SHEETS_SCOPE]);
@@ -180,6 +182,18 @@ export async function appendManualLeadToSheet(leadId: string, lead: NormalizedMa
     headers,
   );
   const row = mapManualLeadToColumns(leadId, lead, completeHeaders);
+  if (receipt) {
+    const audit = completeHeaders.indexOf("Audit Trail");
+    if (audit < 0) throw new Error("Operations audit column is unavailable.");
+    row[audit] = receipt;
+    const identity = createHash("sha256").update(JSON.stringify([lead.name, lead.opportunityInfo].map(
+      text => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " "),
+    ))).digest("hex").slice(0, 32);
+    await atomicOperationsRow(spreadsheetId, sheetName, token, [receipt, `pepper_lead_identity_${identity}`], row);
+    const saved = await getLeadById(leadId);
+    if (!saved || !saved.auditTrail.includes(receipt)) throw new Error("Lead creation could not be verified.");
+    return saved;
+  }
 
   const response = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
@@ -241,20 +255,30 @@ export async function convertManualLeadToActiveJob(
   leadId: string,
   approvedAmountValue = "",
   convertedBy = "Owner",
+  schedule?: ManualSchedule,
+  receipt?: string,
 ): Promise<ManualLeadDecisionResult> {
   const lead = await getLeadById(leadId);
   if (!lead) return { ok: false, message: "Lead not found." };
+  const scheduling = schedule ? validateManualSchedule(schedule) : undefined;
+  if (schedule && !scheduling) return { ok: false, message: "Enter a service date and an increasing arrival window.", lead };
   if (lead.status === APPROVED_STATUS && lead.operationalStatus === APPROVED_STATUS) {
+    const amount = approvedAmountValue ? parseNonNegativeMoney(approvedAmountValue, "Approved amount") : undefined;
+    if ((amount && (!amount.ok || formatMoney(amount.value) !== lead.approvedAmount)) ||
+        (scheduling && (lead.confirmedDate !== scheduling["Confirmed Date"] || lead.confirmedTime !== scheduling["Confirmed Time"]))) {
+      return { ok: false, message: "This lead was already converted with different details.", lead };
+    }
     return { ok: true, lead };
   }
   if (lead.status !== MANUAL_LEAD_STATUS) {
     return { ok: false, message: `Lead is ${lead.status}.`, lead };
   }
-  const approvedAmount = parseNonNegativeMoney(approvedAmountValue, "Approved amount");
+  const approvedAmount = parseNonNegativeMoney(approvedAmountValue || lead.approvedAmount, "Approved amount");
   if (!approvedAmount.ok) return { ok: false, message: approvedAmount.message, lead };
 
   const timestamp = new Date().toISOString();
   const updated = await updateLeadColumns(lead, {
+    ...scheduling,
     Status: APPROVED_STATUS,
     "Approved Amount": formatMoney(approvedAmount.value),
     "Operational Status": APPROVED_STATUS,
@@ -268,7 +292,7 @@ export async function convertManualLeadToActiveJob(
       lead.internalNotes,
       `Manual lead converted to active job. Linked job ID: ${lead.leadId}. Conversion timestamp: ${timestamp}.`,
     ),
-  });
+  }, receipt);
   return { ok: true, lead: updated };
 }
 
@@ -276,32 +300,51 @@ export async function declineManualLead(
   leadId: string,
   reason: string,
   declinedBy = "Owner",
+  disposition: "decline" | "cancel" = "decline",
+  receipt?: string,
 ): Promise<ManualLeadDecisionResult> {
   const lead = await getLeadById(leadId);
   if (!lead) return { ok: false, message: "Lead not found." };
-  if (lead.status === DECLINED_STATUS) return { ok: true, lead };
+  const terminal = disposition === "cancel" ? CANCELLED_STATUS : DECLINED_STATUS;
+  if (lead.status === terminal) return { ok: true, lead };
   if (lead.status !== MANUAL_LEAD_STATUS) {
     return { ok: false, message: `Lead is ${lead.status}.`, lead };
   }
 
   const timestamp = new Date().toISOString();
-  const declineReason = sanitizeDecisionReason(reason || "Not a fit");
+  const declineReason = sanitizeDecisionReason(reason || (disposition === "cancel" ? "Cancelled by owner" : "Not a fit"));
   const updated = await updateLeadColumns(lead, {
-    Status: DECLINED_STATUS,
-    "Operational Status": DECLINED_STATUS,
+    Status: terminal,
+    "Operational Status": terminal,
     "Approval / Decision Timestamp": timestamp,
-    "Decline Reason": declineReason,
+    ...(disposition === "cancel" ? { "Cancelled At": timestamp, "Cancelled By": declinedBy, "Cancellation Reason": declineReason } : { "Decline Reason": declineReason }),
     "Audit Trail": appendAuditEntry(
       lead.auditTrail,
-      `${declinedBy} declined manual lead: ${declineReason}.`,
+      `${declinedBy} marked manual lead ${terminal}: ${declineReason}.`,
       timestamp,
     ),
     "Internal Notes": appendInternalNote(
       lead.internalNotes,
-      `Manual lead declined by ${declinedBy}: ${declineReason}`,
+      `Manual lead marked ${terminal} by ${declinedBy}: ${declineReason}`,
     ),
-  });
+  }, receipt);
   return { ok: true, lead: updated };
+}
+
+export async function updateManualLead(leadId: string, changes: Record<string, string>, receipt: string): Promise<ManualLeadDecisionResult> {
+  const lead = await getLeadById(leadId);
+  if (!lead || lead.status !== MANUAL_LEAD_STATUS) return { ok: false, message: "An open manual lead is required." };
+  const columns = { name: "Name", opportunityInfo: "Project Description", phone: "Phone Number", email: "Email",
+    streetAddress: "Street Address", city: "City", notes: "Internal Notes", approvedAmount: "Approved Amount" } as const;
+  const keys = Object.keys(changes) as (keyof typeof columns)[];
+  if (!keys.length || keys.some(key => !Object.hasOwn(columns, key))) return { ok: false, message: "Unsupported lead field.", lead };
+  const normalized = validateManualLeadInput({ ...lead, opportunityInfo: lead.projectDescription, notes: lead.internalNotes, ...changes });
+  if (!normalized.ok) return { ok: false, message: Object.values(normalized.errors).join(" "), lead };
+  const amount = changes.approvedAmount === undefined ? undefined : parseNonNegativeMoney(changes.approvedAmount, "Approved amount");
+  if (amount && !amount.ok) return { ok: false, message: amount.message, lead };
+  const fields = Object.fromEntries(keys.map(key => [columns[key], key === "approvedAmount"
+    ? (amount?.ok ? formatMoney(amount.value) : "") : normalized.value[key]]));
+  return { ok: true, lead: await updateLeadColumns(lead, fields, receipt) };
 }
 
 export async function approveLead(
@@ -556,6 +599,7 @@ export async function updateActiveJobField(
   field: JobEditField,
   value: string,
   updatedBy = "Owner",
+  receipt?: string,
 ) {
   const lead = await getLeadById(leadId);
   if (!lead) return { ok: false as const, message: "Lead not found." };
@@ -582,9 +626,14 @@ export async function updateActiveJobField(
       internalNotes,
       `${updatedBy} updated ${jobEditLabel(field)}.`,
     ),
-  });
+  }, receipt);
 
   return { ok: true as const, lead: updated };
+}
+
+export async function getOperationsBriefingRows() {
+  const { headers, rows } = await getSheetRows(true);
+  return rows.map((row, index) => sheetRowToLead(headers, row, index + 2));
 }
 
 export function validateJobEdit(field: JobEditField, value: string) {
@@ -650,6 +699,7 @@ export async function completeJob(
   leadId: string,
   input: CloseoutInput,
   completedBy = "Operations",
+  receipt?: string,
 ): Promise<CompletionResult> {
   const lead = await getLeadById(leadId);
   if (!lead) return { ok: false, message: "Lead not found." };
@@ -674,7 +724,7 @@ export async function completeJob(
 
   const timestamp = new Date().toISOString();
   if (lead.historicalTransferStatus !== HISTORICAL_TRANSFER_COMPLETE) {
-    await appendHistoricalJob(leadForHistorical, closeout.value, timestamp, completedBy);
+    await appendHistoricalJob(leadForHistorical, closeout.value, timestamp, completedBy, receipt);
   }
 
   const updated = await updateLeadColumns(lead, {
@@ -693,7 +743,7 @@ export async function completeJob(
       `${completedBy} completed job and transferred historical record. Owner: ${businessOwner}.`,
       timestamp,
     ),
-  });
+  }, receipt);
 
   return { ok: true, lead: updated, historicalAppended: lead.historicalTransferStatus !== HISTORICAL_TRANSFER_COMPLETE };
 }
@@ -780,7 +830,7 @@ async function getSheetRows(readOnly = false) {
   return { headers, rows: payload.values ?? [] };
 }
 
-async function updateLeadColumns(lead: SheetLead, values: Record<string, string>) {
+async function updateLeadColumns(lead: SheetLead, values: Record<string, string>, receipt?: string) {
   const spreadsheetId = requireSpreadsheetId();
   const sheetName = process.env.GOOGLE_SHEET_TAB || "Open Leads";
   const token = await getGoogleAccessToken([SHEETS_SCOPE]);
@@ -791,6 +841,16 @@ async function updateLeadColumns(lead: SheetLead, values: Record<string, string>
     await getSheetHeaders(spreadsheetId, sheetName, token),
   );
   const current = leadToRow(headers, lead);
+  if (receipt) {
+    const expected = createHash("sha256").update(JSON.stringify(lead)).digest("hex").slice(0, 32);
+    const record = createHash("sha256").update(lead.leadId).digest("hex").slice(0, 24);
+    const auditTrail = appendAuditEntry(values["Audit Trail"] ?? lead.auditTrail, receipt);
+    await atomicOperationsRow(spreadsheetId, sheetName, token, [receipt, `pepper_ops_revision_${record}_${expected}`],
+      [], lead.rowNumber, { headers, values: { ...values, "Audit Trail": auditTrail } });
+    const saved = await getLeadById(lead.leadId);
+    if (!saved || !saved.auditTrail.includes(receipt)) throw new Error("Operations update could not be verified.");
+    return saved;
+  }
   for (const [header, value] of Object.entries(values)) {
     const index = headers.indexOf(header);
     if (index >= 0) current[index] = escapeSheetCell(value);
@@ -816,6 +876,50 @@ async function updateLeadColumns(lead: SheetLead, values: Record<string, string>
   }
 
   return sheetRowToLead(headers, current, lead.rowNumber);
+}
+
+async function atomicOperationsRow(
+  spreadsheetId: string, sheetName: string, token: string, ids: string[], row: string[],
+  rowNumber?: number, update?: { headers: string[]; values: Record<string, string> },
+  historicalHeaders?: readonly string[],
+) {
+  const origin = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}`;
+  const authorization = { Authorization: `Bearer ${token}` };
+  const meta = await fetch(origin + "?fields=sheets(properties(sheetId,title)),namedRanges(namedRangeId)", { headers: authorization, cache: "no-store" });
+  if (!meta.ok) throw new Error("Operations sheet metadata is unavailable.");
+  const { sheets, namedRanges } = await meta.json() as {
+    sheets: { properties: { sheetId: number; title: string } }[];
+    namedRanges?: { namedRangeId: string }[];
+  };
+  if (namedRanges?.some(range => range.namedRangeId === ids[0])) return;
+  const identity = /^pepper_ops_([a-f0-9]{32})_[a-f0-9]{32}(_create|_history)?$/.exec(ids[0]);
+  const updateClaim = identity ? [`pepper_ops_update_${identity[1]}${identity[2] ?? ""}`] : [];
+  const sheetId = sheets.find(sheet => sheet.properties.title === sheetName)?.properties.sheetId;
+  if (sheetId === undefined) throw new Error("Operations sheet is unavailable.");
+  const cell = (value: string, header = "") => {
+    if (value && ["Amount", "Project Costs", "Net Profit", "Distance", "Completed", "Approved Amount", "Completion Final Amount"].includes(header) && Number.isFinite(Number(value)))
+      return { userEnteredValue: { numberValue: Number(value) } };
+    if (header === "ROI" && /^-?\d+(?:\.\d+)?%$/.test(value))
+      return { userEnteredValue: { numberValue: Number(value.slice(0, -1)) / 100 }, userEnteredFormat: { numberFormat: { type: "PERCENT", pattern: "0.00%" } } };
+    if (header === "Date" && /^\d{4}-\d{2}-\d{2}$/.test(value))
+      return { userEnteredValue: { numberValue: Date.parse(value) / 86_400_000 + 25_569 }, userEnteredFormat: { numberFormat: { type: "DATE", pattern: "yyyy-mm-dd" } } };
+    return { userEnteredValue: { stringValue: value } };
+  };
+  const changes = update && rowNumber
+    ? Object.entries(update.values).map(([name, value]) => {
+        const columnIndex = update.headers.indexOf(name);
+        if (columnIndex < 0) throw new Error("Operations schema is unavailable.");
+        return { updateCells: { start: { sheetId, rowIndex: rowNumber - 1, columnIndex }, rows: [{ values: [cell(value, name)] }], fields: "userEnteredValue" } };
+      })
+    : [{ appendCells: { sheetId, rows: [{ values: row.map((value, index) => cell(value, historicalHeaders?.[index])) }], fields: historicalHeaders ? "userEnteredValue,userEnteredFormat.numberFormat" : "userEnteredValue" } }];
+  const response = await fetch(origin + ":batchUpdate", {
+    method: "POST", headers: { ...authorization, "Content-Type": "application/json" },
+    body: JSON.stringify({ requests: [
+      ...[...ids, ...updateClaim].map(id => ({ addNamedRange: { namedRange: { namedRangeId: id, name: id, range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 1 } } } })),
+      ...changes
+    ] }),
+  });
+  if (!response.ok) throw new Error("Operations write was not confirmed.");
 }
 
 async function findCalendarEventIdForLead(
@@ -1068,7 +1172,7 @@ function sheetRowToLead(
   row: readonly string[],
   rowNumber: number,
 ): SheetLead {
-  const value = (header: string) => row[headers.indexOf(header)] ?? "";
+  const value = (header: string) => String(row[headers.indexOf(header)] ?? "");
   return {
     rowNumber,
     leadId: value("Unique ID"),
@@ -1450,12 +1554,18 @@ async function appendHistoricalJob(
   closeout: CloseoutValues,
   completedAt: string,
   completedBy: string,
+  receipt?: string,
 ) {
   const spreadsheetId = process.env.HISTORICAL_SPREADSHEET_ID || HISTORICAL_SPREADSHEET_ID;
   const sheetName = process.env.HISTORICAL_SHEET_TAB || "Sheet1";
   const token = await getGoogleAccessToken([SHEETS_SCOPE]);
   const headers = await getSheetHeaders(spreadsheetId, sheetName, token);
   const row = buildHistoricalRow(lead, closeout, completedAt, completedBy, headers);
+  if (receipt) {
+    const identity = createHash("sha256").update(lead.leadId).digest("hex").slice(0, 32);
+    await atomicOperationsRow(spreadsheetId, sheetName, token, [`${receipt}_history`, `pepper_job_history_${identity}`], row, undefined, undefined, headers);
+    return;
+  }
 
   const response = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(

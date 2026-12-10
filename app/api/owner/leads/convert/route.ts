@@ -18,6 +18,9 @@ export async function POST(request: Request) {
   const form = await request.formData();
   const leadId = String(form.get("leadId") ?? "");
   const approvedAmount = String(form.get("approvedAmount") ?? "");
+  const date = String(form.get("serviceDate") ?? "");
+  const start = String(form.get("arrivalStart") ?? "");
+  const end = String(form.get("arrivalEnd") ?? "");
   if (!leadId) return jsonError("Lead ID is required.", 400);
 
   try {
@@ -25,6 +28,7 @@ export async function POST(request: Request) {
       leadId,
       approvedAmount,
       authorization.user.label,
+      date || start || end ? { date, start, end } : undefined,
     );
     if (!result.ok) return jsonError(result.message, 409, { lead: result.lead });
     return Response.json(result);

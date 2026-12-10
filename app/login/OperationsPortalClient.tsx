@@ -651,6 +651,9 @@ function ManualLeadCard({
   onUpdate: (leadId: string, action: LeadAction, values: Record<string, string>) => Promise<void>;
 }) {
   const [approvedAmount, setApprovedAmount] = useState(lead.approvedAmount || "");
+  const [serviceDate, setServiceDate] = useState("");
+  const [arrivalStart, setArrivalStart] = useState("");
+  const [arrivalEnd, setArrivalEnd] = useState("");
   const [declineReason, setDeclineReason] = useState("");
   const isBusy = busyAction !== null;
   const isConvertBusy = busyAction?.leadId === lead.leadId && busyAction.action === "convert";
@@ -691,11 +694,14 @@ function ManualLeadCard({
             <button
               className="button button--primary"
               disabled={isBusy || !approvedAmount.trim()}
-              onClick={() => onUpdate(lead.leadId, "convert", { approvedAmount })}
+              onClick={() => onUpdate(lead.leadId, "convert", { approvedAmount, serviceDate, arrivalStart, arrivalEnd })}
               type="button"
             >
               {isConvertBusy ? "Converting..." : "Convert to Active Job"}
             </button>
+            <label className="field"><span>Service date</span><input type="date" disabled={isBusy} value={serviceDate} onChange={event => setServiceDate(event.target.value)} /></label>
+            <label className="field"><span>Arrival window start</span><input type="time" disabled={isBusy} value={arrivalStart} onChange={event => setArrivalStart(event.target.value)} /></label>
+            <label className="field"><span>Arrival window end</span><input type="time" disabled={isBusy} value={arrivalEnd} onChange={event => setArrivalEnd(event.target.value)} /></label>
           </div>
           <div className="owner-decline-control">
             <label className="field">
