@@ -22,13 +22,15 @@ export async function GET(request: Request) {
       const rows = await getOperationsBriefingRows();
       const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" });
       const today = day.format(new Date());
+      const isToday = (timestamp: string) => Boolean(timestamp && Number.isFinite(Date.parse(timestamp)) && day.format(new Date(timestamp)) === today);
+      const requests = rows.filter(row => [LEAD_STATUS, CONFLICT_STATUS].includes(row.status));
       const active = rows.filter(row => [APPROVED_STATUS, LEGACY_APPROVED_STATUS, IN_PROGRESS_STATUS].includes(row.status));
       const completed = rows.filter(row => row.status === COMPLETED_STATUS && row.completedAt &&
         Number.isFinite(Date.parse(row.completedAt)) && day.format(new Date(row.completedAt)) === today);
       const total = (values: string[]) => values.every(value => /^\d+(?:\.\d{1,2})?$/.test(value))
         ? values.reduce((sum, value) => sum + Math.round(Number(value) * 100), 0) / 100 : null;
       return Response.json({ ok: true,
-        requests: rows.filter(row => [LEAD_STATUS, CONFLICT_STATUS].includes(row.status)).length,
+        requests: requests.length, newRequests: requests.filter(row => isToday(row.createdAt)).length,
         conflicts: rows.filter(row => row.status === CONFLICT_STATUS).length,
         leads: rows.filter(row => row.status === MANUAL_LEAD_STATUS).length,
         active: active.length, upcoming: active.filter(row => /^\d{4}-\d{2}-\d{2}$/.test(row.confirmedDate) && row.confirmedDate >= today).length,
