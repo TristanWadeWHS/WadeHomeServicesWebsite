@@ -10,13 +10,12 @@ test("opens only the scoped read path, separates 503 stages, and never submits a
   const token = "t".repeat(43);
   const url = "https://www.wadehomeservices.com/api/agent/pepper/command-center";
   const request = (key) => new Request(url, { headers: key ? { authorization: `Bearer ${key}` } : {} });
-  const bad = await POST();
-  assert.equal(bad.status, 405);
-  assert.equal(bad.headers.get("allow"), "GET");
   try {
     delete process.env.COMMAND_CENTER_PEPPER_TOKEN;
     assert.equal((await (await GET(request())).json()).code, "pepper_token_unconfigured");
     process.env.COMMAND_CENTER_PEPPER_TOKEN = token;
+    delete process.env.COMMAND_CENTER_PEPPER_WRITES_ENABLED;
+    assert.equal((await POST(request(token))).status, 503);
     assert.equal((await GET(request())).status, 401);
     assert.equal((await GET(request("x".repeat(43)))).status, 401);
     process.env.COMMAND_CENTER_SPREADSHEET_ID = "pepper-fixture";
@@ -51,4 +50,3 @@ test("opens only the scoped read path, separates 503 stages, and never submits a
     Object.assign(process.env, originalEnv);
   }
 });
-

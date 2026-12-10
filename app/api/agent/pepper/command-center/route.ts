@@ -1,7 +1,9 @@
+import { readJsonWithLimit } from "../../../../lib/booking/security";
+import { authorizePepper, verifyPepperApproval, pepperWritesConfigured } from "../../../../lib/command-center/pepperAuth";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { getGoogleAccessToken } from "../../../../lib/booking/google";
 import { HEADERS, fromRow } from "../../../../lib/command-center/model";
-import { spreadsheetId } from "../../../../lib/command-center/store";
+import { spreadsheetId, executePepperApproval, CommandCenterError } from "../../../../lib/command-center/store";
 
 export const runtime = "nodejs";
 const tokenPattern = /^[A-Za-z0-9_-]{43,128}$/;
@@ -49,7 +51,7 @@ export async function GET(request: Request) {
       throw new Error("Unexpected Notes History schema.");
     }
     const notes = rows.slice(1).map(fromRow).filter(note => note.id).map(note => ({
-      ...note, ownerUpdates: "", revision: hash(JSON.stringify(note)).toString("hex")
+      ...note, revision: hash(JSON.stringify(note)).toString("hex")
     }));
     return json({ ok: true, notes });
   } catch {
@@ -59,8 +61,21 @@ export async function GET(request: Request) {
   }
 }
 
-export async function POST() {
-  // This release has no write or approval handler.
-  return new Response(null, { status: 405, headers: { Allow: "GET", "Cache-Control": "no-store" } });
+export async function POST(request: Request) {
+  const status = authorizePepper(request);
+  if (status !== 200) return json({ ok: false }, status);
+  if (!pepperWritesConfigured()) return json({ ok: false }, 503);
+  const parsed = await readJsonWithLimit(request, 250_000);
+  if (!parsed.ok) return json({ ok: false }, parsed.status);
+  const input = parsed.value as { ticket?: unknown; verifyOnly?: unknown } | null;
+  const probe = input?.verifyOnly === true;
+  const approval = verifyPepperApproval(input?.ticket, Date.now(), probe);
+  if (!approval) return json({ ok: false, message: "A valid, unexpired owner approval is required." }, 403);
+  if (probe) return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+  try {
+    return json({ ok: true, ...(await executePepperApproval(approval)) });
+  } catch (error) {
+    return json({ ok: false }, error instanceof CommandCenterError ? error.status : 503);
+  }
 }
 
