@@ -62,11 +62,11 @@ export async function executePepperApproval(approval: PepperApproval) {
     const noted = (text: string) => saved?.ownerUpdates?.split("\n\n").some(
       entry => entry.includes(`Pepper · ${auditId}`) && entry.includes(text));
     if (!saved || !(action.action === "save" ?
-      saved.original === action.original && Object.entries(action.details).every(([key, value]) => saved[key as keyof Note] === value) :
+      saved.original === action.original && (!approval.createdBy || saved.createdBy === approval.createdBy) && Object.entries(action.details).every(([key, value]) => saved[key as keyof Note] === value) :
       action.action === "complete" ? saved.status === "Completed" && saved.completedAt && (!action.note || noted(action.note)) :
       action.action === "cancel" ? saved.status === "Cancelled" && saved.cancellationReason === action.reason :
       action.action === "complete-followup" ? saved.status === "Completed" && saved.completedAt && records.some(
-        child => child.parentNoteId === saved.id && child.original === action.nextStep && child.followUpDate === action.followUpDate) :
+        child => child.parentNoteId === saved.id && child.original === action.nextStep && child.followUpDate === action.followUpDate && (!approval.createdBy || child.createdBy === approval.createdBy)) :
       (action.changes.note === undefined || noted(action.changes.note)) &&
       (action.changes.priority === undefined || saved.priority === action.changes.priority) &&
       (action.changes.followUpDate === undefined || saved.followUpDate === action.changes.followUpDate))) {
@@ -88,10 +88,10 @@ export async function executePepperApproval(approval: PepperApproval) {
     throw new CommandCenterError("This Telegram update already authorized a different receipt.", 409);
   }
   try { switch (action.action) {
-    case "save": await saveOriginal(action.id, action.original, action.details, auditId); break;
+    case "save": await saveOriginal(action.id, action.original, action.details, auditId, approval.createdBy); break;
     case "complete": await completeNote(action.id, auditId, action.note); break;
     case "cancel": await cancelNote(action.id, action.reason, auditId); break;
-    case "complete-followup": await completeWithFollowUp(action.id, action.nextStep, action.followUpDate, auditId); break;
+    case "complete-followup": await completeWithFollowUp(action.id, action.nextStep, action.followUpDate, auditId, approval.createdBy); break;
     case "update": await amendPepperNote(action, revision!, auditId); break;
   } } catch (error) {
     if (await pepperAuditExists(auditId)) return confirmed();
@@ -143,7 +143,7 @@ async function amendPepperNote(action: Extract<PepperApproval["action"], { actio
 
 export async function readNotes() {
   const tabId = await sheetId();
-  const data = await request(`/values/${encodeURIComponent(`'${TAB}'!A:O`)}`);
+  const data = await request(`/values/${encodeURIComponent(`'${TAB}'!A:P`)}`);
   let rows: string[][] = data.values || [];
   if (rows.length === 0) {
     try {
@@ -152,7 +152,7 @@ export async function readNotes() {
         { updateCells: { start: { sheetId: tabId, rowIndex: 0, columnIndex: 0 }, rows: [{ values: HEADERS.map(stringValue => ({ userEnteredValue: { stringValue } })) }], fields: "userEnteredValue" } },
       ] });
     } catch { /* A concurrent initializer may have won; verify below. */ }
-    rows = (await request(`/values/${encodeURIComponent(`'${TAB}'!A:O`)}`)).values || [];
+    rows = (await request(`/values/${encodeURIComponent(`'${TAB}'!A:P`)}`)).values || [];
   }
   // Add trailing fields to older sheets without rewriting any note records.
   if (HEADERS.slice(0, 12).some((header, i) => rows[0]?.[i] !== header) || HEADERS.some((header, i) => rows[0]?.[i] && rows[0][i] !== header)) throw new CommandCenterError("Notes History headers do not match the required Command Center schema.");
@@ -178,11 +178,11 @@ async function sheetId() {
   }
   return sheet.properties.sheetId as number;
 }
-export async function saveOriginal(id: string, original: string, details?: NoteDetails, auditId?: string) {
+export async function saveOriginal(id: string, original: string, details?: NoteDetails, auditId?: string, createdBy?: "Tristan" | "Nina") {
   const notes = await readNotes();
   const existing = notes.find(n => n.id === id);
   if (existing) {
-    if (existing.original !== original || (details && (existing.clientName !== details.clientName || existing.type !== details.type || existing.priority !== details.priority || existing.followUpDate !== details.followUpDate))) throw new CommandCenterError("This save key belongs to a different note. Reload before saving another note.", 409);
+    if ((createdBy && existing.createdBy !== createdBy) || existing.original !== original || (details && (existing.clientName !== details.clientName || existing.type !== details.type || existing.priority !== details.priority || existing.followUpDate !== details.followUpDate))) throw new CommandCenterError("This save key belongs to a different note. Reload before saving another note.", 409);
     return existing;
   }
   const tabId = await sheetId();
@@ -190,7 +190,8 @@ export async function saveOriginal(id: string, original: string, details?: NoteD
     ? fromRow([id, localTimestamp(), details.clientName, "", original, "", details.type, details.priority, details.followUpDate ? "Yes" : "No", details.followUpDate, details.followUpDate ? "Pending" : "Noted", ""])
     : fromRow([id, localTimestamp(), "", "", original, "", "Unprocessed", "Normal", "Unknown", "", "Pending", ""]);
   try {
-    // Atomic unique receipt + append. A concurrent retry cannot append without
+    if (createdBy) note.createdBy = createdBy;
+    // Atomic unique receipt and append. A concurrent retry cannot append without
     // creating the same namedRangeId; Sheets rejects that entire duplicate batch.
     await request(":batchUpdate", { requests: [
       { addNamedRange: { namedRange: { namedRangeId: `cc_${id}`, name: `CC_${id.replaceAll("-", "_")}`, range: { sheetId: tabId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 1 } } } },
@@ -201,7 +202,7 @@ export async function saveOriginal(id: string, original: string, details?: NoteD
   } catch (error) {
     // Reconcile duplicate responses and lost acknowledgements with persisted data.
     const saved = (await readNotes()).find(n => n.id === id);
-    if (saved?.original === original && (!details || (saved.clientName === details.clientName && saved.type === details.type && saved.priority === details.priority && saved.followUpDate === details.followUpDate))) return saved;
+    if (saved?.original === original && (!createdBy || saved.createdBy === createdBy) && (!details || (saved.clientName === details.clientName && saved.type === details.type && saved.priority === details.priority && saved.followUpDate === details.followUpDate))) return saved;
     if (saved) throw new CommandCenterError("This save key belongs to a different note.", 409);
     throw error;
   }
@@ -255,7 +256,7 @@ export async function cancelNote(id: string, reason: unknown, auditId?: string) 
   if (note.completedAt || note.status === "Completed") throw new CommandCenterError("This note has already been completed.", 409);
   return closeRecord(note, row, "Cancelled", reason.trim(), undefined, auditId);
 }
-export async function completeWithFollowUp(id: string, original: unknown, date: unknown, auditId?: string) {
+export async function completeWithFollowUp(id: string, original: unknown, date: unknown, auditId?: string, createdBy?: "Tristan" | "Nina") {
   if (typeof original !== "string" || !original.trim() || original.length > 40000 || !validDate(date)) throw new CommandCenterError("Enter the next step and a valid follow-up date.", 400);
   const { note, row } = await findNote(id);
   // Stable child IDs make lost acknowledgements and concurrent retries safe.
@@ -267,7 +268,7 @@ export async function completeWithFollowUp(id: string, original: unknown, date: 
     if (child && child.original === original.trim() && child.followUpDate === date) return { note, followUp: child };
     throw new CommandCenterError("This note has already been completed. Refresh to see its latest status.", 409);
   }
-  const child: Note = { ...note, id: childId, timestamp: localTimestamp(), original: original.trim(), summary: "", type: "Client follow-up", followUp: "Yes", followUpDate: date, status: "Pending", completedAt: "", cancellationReason: "", parentNoteId: id, ownerUpdates: "" };
+  const child: Note = { ...note, id: childId, timestamp: localTimestamp(), original: original.trim(), summary: "", type: "Client follow-up", followUp: "Yes", followUpDate: date, status: "Pending", completedAt: "", cancellationReason: "", parentNoteId: id, ownerUpdates: "", createdBy };
   const completed = await closeRecord(note, row, "Completed", "", child, auditId);
   return { note: completed, followUp: child };
 }

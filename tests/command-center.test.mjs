@@ -59,7 +59,7 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
     if (url.includes("fields=namedRanges")) return Response.json({ namedRanges: [...receipts].map(namedRangeId => ({ namedRangeId })) });
     if (url.includes("?fields=")) return Response.json({ properties: { title: "Owner renamed this spreadsheet" }, sheets: missingSheet ? [] : [{ properties: { sheetId: 7, title: "Notes History", gridProperties: { columnCount: gridColumns } } }] });
     if (url.endsWith("/values:batchUpdate")) {
-      for (const entry of body.data) { const m = /!([A-O])(\d+)/.exec(entry.range); const column = m[1].charCodeAt(0) - 65; entry.values[0].forEach((v, i) => { rows[Number(m[2]) - 1][column + i] = v; }); }
+      for (const entry of body.data) { const m = /!([A-P])(\d+)/.exec(entry.range); const column = m[1].charCodeAt(0) - 65; entry.values[0].forEach((v, i) => { rows[Number(m[2]) - 1][column + i] = v; }); }
       return Response.json({});
     }
     if (url.endsWith(":batchUpdate")) {
@@ -106,12 +106,12 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
       details: { clientName: "Fixture", type: "General", priority: "Normal", followUpDate: "" }
     };
     let updateId = 8;
-    function sign(action, revision, owner = "42", issuedAt = Date.now(), telegramUpdateId = ++updateId, audience = "whs-pepper-telegram-command-center-v1", actionIndex) {
+    function sign(action, revision, owner = "42", issuedAt = Date.now(), telegramUpdateId = ++updateId, audience = "whs-pepper-telegram-command-center-v1", actionIndex, createdBy) {
       const payload = Buffer.from(JSON.stringify({ audience, approvalId: randomUUID(), issuedAt,
-        revision, action, telegramOwnerId: owner, telegramUpdateId, actionIndex })).toString("base64url");
+        revision, action, telegramOwnerId: owner, telegramUpdateId, actionIndex, createdBy })).toString("base64url");
       return `${payload}.${createHmac("sha256", "a".repeat(43)).update(payload).digest("base64url")}`;
     }
-    const ticket = sign(action, null);
+    const ticket = sign(action, null, "42", Date.now(), ++updateId, undefined, undefined, "Nina");
     const probe = sign(action, null, "42", Date.now(), 0, "whs-pepper-command-center-probe-v1");
     assert.equal((await pepperWrite(machine({ ticket: probe, verifyOnly: true }))).status, 204);
     assert.equal((await pepperWrite(machine({ ticket: probe }))).status, 403);
@@ -142,6 +142,7 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
     assert.equal((await pepperWrite(machine({ ticket: updateTicket }))).status, 200);
     const updated = await current(action.id);
     assert.equal(updated.original, action.original);
+    assert.equal(rows.find(row => row[0] === action.id)[15], "Nina");
     assert.match(updated.ownerUpdates, /=literal amendment/);
     assert.equal(updated.priority, "High");
     assert.equal(updated.followUpDate, "2026-12-29");
@@ -153,7 +154,9 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
     assert.equal((await pepperWrite(machine({ ticket: sign({ action: "cancel", id: linked.id, reason: "Fixture cancellation" }, linked.revision) }))).status, 200);
     assert.equal((await current(linked.id)).cancellationReason, "Fixture cancellation");
     const nextAction = { ...action, id: randomUUID() };
-    assert.equal((await pepperWrite(machine({ ticket: sign(nextAction, null) }))).status, 200);
+    assert.equal((await pepperWrite(machine({ ticket: sign(nextAction, null, "42", Date.now(), ++updateId, undefined, undefined, "Brodie") }))).status, 403);
+    assert.equal((await pepperWrite(machine({ ticket: sign(nextAction, null, "42", Date.now(), ++updateId, undefined, undefined, "Tristan") }))).status, 200);
+    assert.equal(rows.find(row => row[0] === nextAction.id)[15], "Tristan");
     const other = await current(nextAction.id);
     assert.equal((await pepperWrite(machine({ ticket: sign({ action: "complete", id: other.id, note: "Fixture voicemail and text" }, other.revision) }))).status, 200);
     const completedByPepper = await current(other.id);
@@ -182,7 +185,7 @@ test("API/storage: durable save, atomic retries, AI failure, completion, RBAC an
     const crossOrigin = req({ action: "save", id, original }, ROLE_OWNER); crossOrigin.headers.set("origin", "https://other.test");
     assert.equal((await POST(crossOrigin)).status, 403);
     const savedResponse = await POST(req({ action: "save", id, original }, ROLE_OWNER));
-    assert.equal(savedResponse.status, 200); assert.equal(gridColumns, 15, "Existing sheets expand for optional owner updates");
+    assert.equal(savedResponse.status, 200); assert.equal(gridColumns, HEADERS.length, "Existing sheets expand for optional owner updates and creation attribution");
     const savedPayload = await savedResponse.json();
     assert.equal(savedPayload.message, "Saved."); assert.equal(savedPayload.note.original, original); assert.equal(savedPayload.note.id, id);
     assert.match(savedPayload.note.timestamp, /T\d{2}:\d{2}:\d{2}-0[78]:00$/);
