@@ -463,13 +463,14 @@ p {
 .team-banner-grid {
   display: grid;
   gap: 20px;
+  grid-auto-rows: 1fr;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   margin-top: 28px;
   max-width: 1120px;
 }
 
 .team-banner {
-  align-items: center;
+  align-items: flex-start;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(244, 245, 242, 0.88)),
     white;
@@ -477,6 +478,7 @@ p {
   border-radius: 8px;
   box-shadow: 0 18px 44px rgba(8, 37, 29, 0.08);
   display: flex;
+  flex-direction: column;
   gap: clamp(18px, 3vw, 28px);
   min-height: 188px;
   min-width: 0;
@@ -484,12 +486,14 @@ p {
 }
 
 .team-banner__image {
+  aspect-ratio: 4 / 3;
   background: #d8ddd7;
   border: 1px solid rgba(18, 63, 47, 0.14);
   border-radius: 7px;
-  flex: 0 0 clamp(150px, 14vw, 190px);
-  height: clamp(150px, 14vw, 190px);
+  flex: none;
+  max-height: 280px;
   overflow: hidden;
+  width: 100%;
 }
 
 .team-banner__image img {
@@ -500,11 +504,19 @@ p {
   width: 100%;
 }
 
+.team-banner__image--contain {
+  background: #000;
+}
+
+.team-banner__image--contain img {
+  object-fit: contain;
+}
+
 .team-banner__body {
   min-width: 0;
 }
 
-.team-banner__body p {
+.team-banner__body > p:first-child {
   color: var(--moss);
   font-size: clamp(0.86rem, 1vw, 0.98rem);
   font-weight: 900;
@@ -518,6 +530,29 @@ p {
   font-size: clamp(1.75rem, 2.6vw, 2.55rem);
   line-height: 1.04;
   margin-bottom: 0;
+}
+
+.team-banner__subtitle {
+  color: var(--charcoal);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  margin: 6px 0 0;
+}
+
+@media (min-width: 1200px) {
+  .team-banner-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .team-banner__body > p:first-child {
+    min-height: 2lh;
+  }
+}
+
+@media (max-width: 700px) {
+  .team-banner-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .review-rail {
@@ -1753,7 +1788,6 @@ p {
 
   .service-grid,
   .process-grid,
-  .team-banner-grid,
   .choice-grid,
   .choice-grid--two,
   .field-grid,
@@ -1815,15 +1849,8 @@ p {
     font-size: 0.56rem;
   }
 
-  .team-banner {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
   .team-banner__image {
-    flex-basis: auto;
     height: min(58vw, 220px);
-    width: 100%;
   }
 
   .actions,
